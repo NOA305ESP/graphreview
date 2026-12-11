@@ -140,36 +140,66 @@ def write_index(conn: sqlite3.Connection, repo_root: str, extractions, edges, re
 
 
 def _matching_symbols(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
+    """The one symbol-matching rule (plain name, or Class.method qualified).
+
+    query.matching_symbols delegates here; do not re-implement the SQL.
+    """
     if "." in name:
         rows = conn.execute(
             "SELECT s.*, f.path AS file_path FROM symbols s"
-            " JOIN files f ON f.id = s.file_id WHERE s.qualified_name = ?",
+            " JOIN files f ON f.id = s.file_id WHERE s.qualified_name = ?"
+            " ORDER BY f.path, s.start_line",
             (name,),
         ).fetchall()
         if rows:
             return rows
     return conn.execute(
         "SELECT s.*, f.path AS file_path FROM symbols s"
-        " JOIN files f ON f.id = s.file_id WHERE s.name = ? AND s.kind != 'module'",
+        " JOIN files f ON f.id = s.file_id WHERE s.name = ? AND s.kind != 'module'"
+        " ORDER BY f.path, s.start_line",
         (name,),
     ).fetchall()
+
+
+def callers_of(conn: sqlite3.Connection, symbol_id: int) -> list[dict]:
+    """Edges into one symbol id, with caller details (single implementation;
+    query.direct_callers delegates here)."""
+    rows = conn.execute(
+        "SELECT e.id AS edge_id, e.line, e.confidence,"
+        " cs.id AS caller_id, cs.qualified_name AS caller, cs.name AS caller_name,"
+        " cf.path AS caller_file, f.path AS call_file"
+        " FROM edges e"
+        " JOIN symbols cs ON cs.id = e.caller_symbol_id"
+        " JOIN files cf ON cf.id = cs.file_id"
+        " JOIN files f ON f.id = e.file_id"
+        " WHERE e.callee_symbol_id = ? ORDER BY f.path, e.line",
+        (symbol_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def callees_of(conn: sqlite3.Connection, symbol_id: int) -> list[dict]:
+    """Edges out of one symbol id, with callee details (single implementation;
+    query.direct_callees delegates here)."""
+    rows = conn.execute(
+        "SELECT e.id AS edge_id, e.line, e.confidence, e.callee_name,"
+        " ts.id AS callee_id, ts.qualified_name AS callee, tf.path AS callee_file,"
+        " f.path AS call_file"
+        " FROM edges e"
+        " LEFT JOIN symbols ts ON ts.id = e.callee_symbol_id"
+        " LEFT JOIN files tf ON tf.id = ts.file_id"
+        " JOIN files f ON f.id = e.file_id"
+        " WHERE e.caller_symbol_id = ? ORDER BY f.path, e.line",
+        (symbol_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def callers(conn: sqlite3.Connection, name: str) -> list[dict]:
     """Edges into any symbol matching `name`, with caller details."""
     out = []
     for sym in _matching_symbols(conn, name):
-        rows = conn.execute(
-            "SELECT e.line, e.confidence, cs.qualified_name AS caller,"
-            " cf.path AS caller_file, f.path AS call_file"
-            " FROM edges e"
-            " JOIN symbols cs ON cs.id = e.caller_symbol_id"
-            " JOIN files cf ON cf.id = cs.file_id"
-            " JOIN files f ON f.id = e.file_id"
-            " WHERE e.callee_symbol_id = ? ORDER BY cf.path, e.line",
-            (sym["id"],),
-        ).fetchall()
-        for r in rows:
+        for r in callers_of(conn, sym["id"]):
             out.append(
                 {
                     "callee": sym["qualified_name"],
@@ -188,17 +218,7 @@ def callees(conn: sqlite3.Connection, name: str) -> list[dict]:
     """Edges out of any symbol matching `name`, with callee details."""
     out = []
     for sym in _matching_symbols(conn, name):
-        rows = conn.execute(
-            "SELECT e.line, e.confidence, e.callee_name,"
-            " ts.qualified_name AS callee, tf.path AS callee_file, f.path AS call_file"
-            " FROM edges e"
-            " LEFT JOIN symbols ts ON ts.id = e.callee_symbol_id"
-            " LEFT JOIN files tf ON tf.id = ts.file_id"
-            " JOIN files f ON f.id = e.file_id"
-            " WHERE e.caller_symbol_id = ? ORDER BY f.path, e.line",
-            (sym["id"],),
-        ).fetchall()
-        for r in rows:
+        for r in callees_of(conn, sym["id"]):
             out.append(
                 {
                     "caller": sym["qualified_name"],

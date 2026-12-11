@@ -125,6 +125,80 @@ def _run_review(conn, args) -> int:
         return 2
     if result.get("usage"):
         print(f"usage: {result['usage']}", file=sys.stderr)
+    return _print_review_result(result)
+
+
+def _run_review_pr(conn, args) -> int:
+    import os
+
+    from graphreview.github.pr import (
+        GitHubError,
+        fetch_pr,
+        format_comment,
+        github_token,
+        parse_pr_ref,
+        post_or_update_comment,
+    )
+    from graphreview.review.model import ModelError, get_backend
+    from graphreview.review.orchestrator import review_diff
+
+    try:
+        owner, repo, number = parse_pr_ref(args.pr)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    token = github_token()
+    if not token and not args.dry_run:
+        print(
+            "error: GITHUB_TOKEN is not set — needed to post the comment "
+            "(or use --dry-run to only print it)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        pr = fetch_pr(owner, repo, number, token)
+    except GitHubError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    root = args.repo or query.repo_root(conn)
+    indexed_name = os.path.basename(root.rstrip("/")) if root else ""
+    if indexed_name and indexed_name != repo:
+        print(
+            f"warning: the index was built from '{indexed_name}' but the PR "
+            f"is on '{repo}' — the graph may not match this repository",
+            file=sys.stderr,
+        )
+    try:
+        backend = get_backend(args.backend)
+        result = review_diff(
+            conn, root, pr["diff"], backend, hops=args.hops, budget=args.budget
+        )
+    except (ValueError, ModelError) as exc:
+        print(f"error: review failed: {exc}", file=sys.stderr)
+        return 2
+    comment = format_comment(result, pr, owner, repo, number)
+    if args.dry_run:
+        print(comment)
+        print(
+            f"# dry-run: {len(result['findings'])} verified finding(s); "
+            "comment not posted",
+            file=sys.stderr,
+        )
+        return 0
+    try:
+        action, url = post_or_update_comment(owner, repo, number, comment, token)
+    except GitHubError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"comment {action}: {url}")
+    print(
+        f"findings: {len(result['findings'])} verified, "
+        f"{len(result['dropped'])} dropped by verification"
+    )
+    return 0
+
+
+def _print_review_result(result) -> int:
     print(f"backend: {result['backend']}")
     print(f"findings in: {len(result['findings_in'])}")
     for f in result["findings_in"]:
@@ -205,6 +279,27 @@ def main(argv: list[str] | None = None) -> int:
         "--budget", type=int, default=12000, help="context token budget (default 12000)"
     )
 
+    p_review_pr = sub.add_parser(
+        "review-pr", help="review a GitHub PR and post one summary comment"
+    )
+    p_review_pr.add_argument("pr", help="PR URL or owner/repo#123")
+    p_review_pr.add_argument("--repo", help="repo root for source text (default: indexed root)")
+    p_review_pr.add_argument(
+        "--backend",
+        choices=("mock", "openai"),
+        default=None,
+        help="model backend (default: openai when GRAPHREVIEW_BASE_URL is set; mock is never selected implicitly)",
+    )
+    p_review_pr.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="fetch and review, print the comment, do not post it",
+    )
+    p_review_pr.add_argument("--hops", type=int, default=1, help="context depth (default 1)")
+    p_review_pr.add_argument(
+        "--budget", type=int, default=12000, help="context token budget (default 12000)"
+    )
+
     sub.add_parser("stats", help="show index statistics")
 
     args = parser.parse_args(argv)
@@ -255,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_impact(result)
         elif args.command == "review":
             return _run_review(conn, args)
+        elif args.command == "review-pr":
+            return _run_review_pr(conn, args)
         elif args.command == "stats":
             print(_format_stats(graphstore.stats(conn)))
         elif args.command == "callers":

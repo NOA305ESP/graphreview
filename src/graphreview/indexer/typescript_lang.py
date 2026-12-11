@@ -168,7 +168,22 @@ def _collect_imports(node, src, relpath, out: list[ImportRec]) -> None:
             if source_node is not None:
                 raw = _text(source_node, src)
                 module = raw[1:-1] if len(raw) >= 2 and raw[0] in "\"'`" else raw
+                recorded = False
                 for c in child.children:
+                    if c.type == "namespace_export":
+                        # `export * as ns from "./mod"`
+                        for sub in c.children:
+                            if sub.type == "identifier":
+                                out.append(
+                                    ImportRec(
+                                        file=relpath,
+                                        module=module,
+                                        imported_name="*",
+                                        local_name=_text(sub, src),
+                                    )
+                                )
+                                recorded = True
+                        continue
                     if c.type != "export_clause":
                         continue
                     for spec in c.children:
@@ -188,6 +203,19 @@ def _collect_imports(node, src, relpath, out: list[ImportRec]) -> None:
                                 local_name=local,
                             )
                         )
+                        recorded = True
+                if not recorded:
+                    # `export * from "./mod"` — a wildcard re-export: the
+                    # barrel's namespace includes everything the target
+                    # defines, which is what resolution needs to follow.
+                    out.append(
+                        ImportRec(
+                            file=relpath,
+                            module=module,
+                            imported_name="*",
+                            local_name="*",
+                        )
+                    )
         if child.type == "import_statement":
             source_node = child.child_by_field_name("source")
             module = ""

@@ -9,10 +9,12 @@ Pipeline (docs/architecture.md, section 3):
    deterministic dropping, exactly like query.context_pack.
 3. Call a model backend (review/model.py) with the pack as the prompt.
 4. **Verification pass:** a finding survives only if (a) its `evidence`
-   names a symbol that exists in the graph, and (b) its cited file:line is
-   grounded — present in the diff's new-side lines or in an included pack
-   item (definition range, caller/callee call site). Every drop is logged
-   with its reason.
+   names a symbol that exists in the graph or is defined by the diff
+   itself, (b) its cited file:line is grounded — present in the diff's
+   new-side lines or in an included pack item (definition range,
+   caller/callee call site), and (c) the cited location is associated
+   with the evidence symbol in the pack, not merely grounded somewhere.
+   Every drop is logged with its reason.
 
 Posting findings to GitHub is NOT implemented here — that remains the
 GitHub integration stub's job. This module returns findings as data.
@@ -20,11 +22,46 @@ GitHub integration stub's job. This module returns findings as data.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from graphreview import graphstore, query
 from graphreview.diffparse import parse_unified_diff
 from graphreview.review import model as model_layer
+
+# Definition patterns applied to lines a diff ADDS. The index describes the
+# pre-change tree, so symbols a patch introduces are not in the graph; these
+# patterns let the verification pass ground findings about new code against
+# the diff itself. Heuristic by design (line-level, no parsing) — a symbol
+# found this way is labelled as diff-defined wherever it is reported.
+_DEF_RES = [
+    re.compile(p)
+    for p in (
+        r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)",
+        r"^\s*class\s+([A-Za-z_]\w*)",
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)",
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=",
+        r"^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)",
+    )
+]
+
+
+def diff_defined_symbols(file_diffs) -> dict:
+    """Symbols introduced by a diff: name -> {file, line} (new-side)."""
+    found: dict[str, dict] = {}
+    for fd in file_diffs:
+        for h in fd.hunks:
+            for ln in h.lines:
+                if ln.kind != "add":
+                    continue
+                for rx in _DEF_RES:
+                    m = rx.match(ln.text)
+                    if m:
+                        found.setdefault(
+                            m.group(1), {"file": fd.path, "line": ln.new_lineno}
+                        )
+                        break
+    return found
 
 
 def build_context_pack(
@@ -35,11 +72,26 @@ def build_context_pack(
     budget: int = 12000,
 ) -> dict:
     """Assemble the review context pack for a diff. See module docstring."""
+    query.validate_pack_params(hops, budget)
     impact = query.impact(conn, diff_text)
+    file_diffs = parse_unified_diff(diff_text)
     items: list[dict] = []
     dropped: list[dict] = []
     grounded: set[tuple[str, int]] = set()
     used = 0
+
+    # Evidence binding: symbol name -> the (file, line) locations in this
+    # pack that are actually about that symbol. Verification requires a
+    # finding's cited location to be associated with its evidence symbol,
+    # not merely grounded somewhere. Diff-defined symbols start with the
+    # new-side lines of the hunk that introduces them.
+    symbol_lines: dict[str, set[tuple[str, int]]] = {}
+    diff_symbols = diff_defined_symbols(file_diffs)
+    for fd in file_diffs:
+        hunk_lines = {(fd.path, n) for h in fd.hunks for n in h.new_lines()}
+        for name, info in diff_symbols.items():
+            if info["file"] == fd.path:
+                symbol_lines.setdefault(name, set()).update(hunk_lines)
 
     def try_add(kind: str, ref: str, text: str) -> bool:
         nonlocal used
@@ -54,7 +106,7 @@ def build_context_pack(
     # --- 1. the diff itself -------------------------------------------------
     diff_text_block = "## Diff\n```diff\n" + diff_text.rstrip("\n") + "\n```"
     if try_add("diff", "diff", diff_text_block):
-        for fd in parse_unified_diff(diff_text):
+        for fd in file_diffs:
             for h in fd.hunks:
                 for ln in h.new_lines():
                     grounded.add((fd.path, ln))
@@ -91,8 +143,18 @@ def build_context_pack(
         if try_add(
             "definition", f"{sym['file']}:{sym['start_line']}", header + "\n```\n" + src + "\n```"
         ):
+            assoc = symbol_lines.setdefault(sym["qualified_name"], set())
             for ln in range(sym["start_line"], sym["end_line"] + 1):
                 grounded.add((sym["file"], ln))
+                assoc.add((sym["file"], ln))
+            # The definition's coordinates are pre-change; the diff's
+            # new-side lines in the same file are the post-change view of
+            # the same code, so they ground citations for this symbol too.
+            for fd in file_diffs:
+                if fd.path == sym["file"]:
+                    for h in fd.hunks:
+                        for n in h.new_lines():
+                            assoc.add((fd.path, n))
 
     # --- 3. blast radius: callers, BFS up to `hops` levels ------------------
     frontier = {r["id"]: r for r in changed_rows}
@@ -111,6 +173,9 @@ def build_context_pack(
                 )
                 if try_add("caller", ref, text):
                     grounded.add((e["call_file"], e["line"]))
+                    symbol_lines.setdefault(
+                        frontier[sid]["qualified_name"], set()
+                    ).add((e["call_file"], e["line"]))
                 row = conn.execute(
                     "SELECT s.*, f.path AS file_path FROM symbols s"
                     " JOIN files f ON f.id = s.file_id WHERE s.id = ?",
@@ -131,6 +196,10 @@ def build_context_pack(
             text = f"Callee: {row['qualified_name']} calls {target}{loc} at {ref} [{e['confidence']}]"
             if try_add("callee", ref, text):
                 grounded.add((e["call_file"], e["line"]))
+                if target:
+                    symbol_lines.setdefault(target, set()).add(
+                        (e["call_file"], e["line"])
+                    )
 
     # --- 5. related tests -----------------------------------------------------
     if impact["related_tests"]:
@@ -144,10 +213,14 @@ def build_context_pack(
         ["# GraphReview context pack"] + [it["text"] for it in items]
     )
     if dropped:
-        text += (
+        notice = (
             f"\n\n# Dropped by budget: {len(dropped)} item(s)"
             f" ({sum(d['tokens'] for d in dropped)} tokens over)"
         )
+        # The notice is part of the pack the model reads, so its cost is
+        # counted in tokens_used rather than appended for free.
+        used += query.estimate_tokens(notice)
+        text += notice
     prompt = (
         "Review the change below. The context pack contains the diff, the"
         " definitions of the changed symbols, their callers and callees"
@@ -161,6 +234,8 @@ def build_context_pack(
         "tokens_used": used,
         "budget": budget,
         "grounded_lines": sorted(grounded),
+        "symbol_lines": {k: sorted(v) for k, v in symbol_lines.items()},
+        "diff_symbols": diff_symbols,
         "text": text,
         "prompt": prompt,
     }
@@ -170,9 +245,40 @@ def verify_findings(
     conn: sqlite3.Connection,
     findings: list[dict],
     grounded_lines,
+    symbol_lines=None,
+    diff_symbols=None,
 ) -> tuple[list[dict], list[dict]]:
-    """Split raw findings into (kept, dropped-with-reason). See docstring."""
+    """Split raw findings into (kept, dropped-with-reason). See docstring.
+
+    A finding survives only if all three hold:
+
+    1. its `evidence` names a symbol that exists — in the graph, or defined
+       by the diff itself (`diff_symbols`: the index is pre-change, so new
+       code is grounded against the patch that introduces it);
+    2. its cited file:line is grounded — present in the diff or the pack;
+    3. the cited location is *associated with the evidence symbol* in this
+       pack (its definition range, a call site of it, or the hunk that
+       introduces it) — a real symbol plus an unrelated grounded line is
+       not evidence.
+    """
     grounded = set(grounded_lines)
+    symbol_lines = symbol_lines or {}
+    diff_symbols = diff_symbols or {}
+
+    def associated_lines(evidence: str):
+        """Union of pack locations associated with `evidence`, or None."""
+        sets = []
+        tail = evidence.rsplit(".", 1)[-1]
+        for key, lines in symbol_lines.items():
+            if key == evidence or key.rsplit(".", 1)[-1] == tail:
+                sets.append(set(lines))
+        if not sets:
+            return None
+        out: set = set()
+        for s in sets:
+            out |= s
+        return out
+
     kept: list[dict] = []
     dropped: list[dict] = []
     for f in findings:
@@ -182,9 +288,14 @@ def verify_findings(
             dropped.append({"finding": f, "reason": "malformed finding (needs file, line, claim, evidence)"})
             continue
         evidence = str(f["evidence"])
-        if not query.symbol_exists(conn, evidence):
+        assoc = associated_lines(evidence)
+        if (
+            not query.symbol_exists(conn, evidence)
+            and evidence not in diff_symbols
+            and assoc is None
+        ):
             dropped.append(
-                {"finding": f, "reason": f"evidence symbol '{evidence}' not in graph"}
+                {"finding": f, "reason": f"evidence symbol '{evidence}' not in graph or diff"}
             )
             continue
         try:
@@ -197,6 +308,28 @@ def verify_findings(
                 {
                     "finding": f,
                     "reason": f"cited location {f['file']}:{line} not in diff or context pack",
+                }
+            )
+            continue
+        if assoc is None:
+            dropped.append(
+                {
+                    "finding": f,
+                    "reason": (
+                        f"evidence symbol '{evidence}' has no associated "
+                        "locations in this diff or context pack"
+                    ),
+                }
+            )
+            continue
+        if (str(f["file"]), line) not in assoc:
+            dropped.append(
+                {
+                    "finding": f,
+                    "reason": (
+                        f"cited location {f['file']}:{line} is not associated "
+                        f"with evidence symbol '{evidence}'"
+                    ),
                 }
             )
             continue
@@ -219,9 +352,16 @@ def review_diff(
         "grounded_lines": pack["grounded_lines"],
     }
     findings_in = backend.generate(pack["prompt"], backend_pack)
-    kept, dropped = verify_findings(conn, findings_in, pack["grounded_lines"])
+    kept, dropped = verify_findings(
+        conn,
+        findings_in,
+        pack["grounded_lines"],
+        symbol_lines=pack["symbol_lines"],
+        diff_symbols=pack["diff_symbols"],
+    )
     return {
         "backend": backend.name,
+        "usage": getattr(backend, "last_usage", None),
         "pack": {
             "items": len(pack["items"]),
             "tokens_used": pack["tokens_used"],
@@ -238,7 +378,7 @@ def review_pull_request(db_path: str, diff: str) -> list[dict]:
     """Review a unified diff against the graph stored at `db_path`.
 
     Uses the backend selected by the environment (OpenAI-compatible when
-    GRAPHREVIEW_BASE_URL is set, otherwise the deterministic mock) and
+    GRAPHREVIEW_BASE_URL is set; the mock is never selected implicitly) and
     returns the findings that survive verification. GitHub posting is not
     implemented — see graphreview.github.webhook.
     """

@@ -97,3 +97,20 @@ def test_tsconfig_paths_alias(tmp_path):
     })
     callers = graphstore.callers(conn, "widget")
     assert any(c["confidence"] == "import" for c in callers), callers
+
+
+def test_jsonc_string_with_slashes_survives(tmp_path):
+    from graphreview.indexer.resolve import load_tsconfig_aliases
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "tsconfig.json").write_text(
+        '{\n'
+        '  "homepage": "https://example.com//docs",\n'
+        '  "compilerOptions": {\n'
+        '    "baseUrl": ".",\n'
+        '    "paths": { "@app/*": ["src/*"] }\n'
+        "  }\n}\n"
+    )
+    aliases = load_tsconfig_aliases(str(repo), {"tsconfig.json"})
+    assert ("@app/*", ["src/*"]) in aliases, aliases

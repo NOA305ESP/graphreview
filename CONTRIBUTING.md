@@ -8,7 +8,7 @@ is a stub (see README status table and `docs/architecture.md`).
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 ```
 
 Run the CLI from the source tree:
@@ -16,6 +16,12 @@ Run the CLI from the source tree:
 ```bash
 .venv/bin/python -m graphreview index /path/to/repo
 .venv/bin/python -m graphreview stats
+```
+
+Run the tests (also what CI runs):
+
+```bash
+.venv/bin/python -m pytest tests/ -q
 ```
 
 ## Ground rules

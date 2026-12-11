@@ -31,6 +31,7 @@ the graph cannot support — depth without the noise.
 | SQLite graph store + queries | **Working** (via the CLI below) |
 | Graph query API (context packs, related tests, diff impact) | **Working** (library + CLI; HTTP API planned) — see [docs/PROOF2.md](docs/PROOF2.md) |
 | Review orchestrator (CLI-first, verification pass) | **Working** with mock + OpenAI-compatible backends — see [docs/PROOF2.md](docs/PROOF2.md) |
+| Test suite (pytest) + CI workflow | **Working** — suite in `tests/`; CI runs it plus a self-index smoke test on push/PR |
 | GitHub webhook / App | Stub — not implemented |
 | FastAPI service | Stub — not implemented |
 

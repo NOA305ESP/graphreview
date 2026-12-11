@@ -88,10 +88,14 @@ def build_context_pack(
     symbol_lines: dict[str, set[tuple[str, int]]] = {}
     diff_symbols = diff_defined_symbols(file_diffs)
     for fd in file_diffs:
-        hunk_lines = {(fd.path, n) for h in fd.hunks for n in h.new_lines()}
-        for name, info in diff_symbols.items():
-            if info["file"] == fd.path:
-                symbol_lines.setdefault(name, set()).update(hunk_lines)
+        for h in fd.hunks:
+            # Per-hunk scoping: a diff-defined symbol is associated only
+            # with the new-side lines of the hunk that introduces it —
+            # not with every hunk in the file.
+            hunk_new = {(fd.path, n) for n in h.new_lines()}
+            for name, info in diff_symbols.items():
+                if info["file"] == fd.path and info["line"] in h.new_lines():
+                    symbol_lines.setdefault(name, set()).update(hunk_new)
 
     # --- 1. the diff itself -------------------------------------------------
     diff_text_block = "## Diff\n```diff\n" + diff_text.rstrip("\n") + "\n```"
@@ -116,6 +120,21 @@ def build_context_pack(
     # --- 2. changed-symbol definitions --------------------------------------
     changed_rows: list[dict] = []
     for sym in impact["changed_symbols"]:
+        if sym["kind"] == "module":
+            # Module symbols have no definition body to show (range 0-0 and
+            # matching_symbols filters them out) — but their neighbourhood
+            # is real: top-level call sites are the module's callees, and
+            # they belong in the pack. Fetch the row directly and skip the
+            # definition item.
+            row = conn.execute(
+                "SELECT s.*, f.path AS file_path FROM symbols s"
+                " JOIN files f ON f.id = s.file_id"
+                " WHERE f.path = ? AND s.kind = 'module'",
+                (sym["file"],),
+            ).fetchone()
+            if row:
+                changed_rows.append(dict(row))
+            continue
         rows = query.matching_symbols(conn, sym["qualified_name"])
         for row in rows:
             if row["file_path"] == sym["file"] and row["start_line"] == sym["start_line"]:
@@ -134,14 +153,19 @@ def build_context_pack(
             for ln in range(sym["start_line"], sym["end_line"] + 1):
                 grounded.add((sym["file"], ln))
                 assoc.add((sym["file"], ln))
-            # The definition's coordinates are pre-change; the diff's
-            # new-side lines in the same file are the post-change view of
-            # the same code, so they ground citations for this symbol too.
+            # The definition's coordinates are pre-change; the new-side
+            # lines of the hunks that touch this symbol are the post-change
+            # view of the same code, so they ground citations for it too.
+            # (Scoped to touching hunks, not the whole file.)
             for fd in file_diffs:
                 if fd.path == sym["file"]:
                     for h in fd.hunks:
-                        for n in h.new_lines():
-                            assoc.add((fd.path, n))
+                        if any(
+                            sym["start_line"] <= t <= sym["end_line"]
+                            for t in h.touched_old_lines()
+                        ):
+                            for n in h.new_lines():
+                                assoc.add((fd.path, n))
 
     # --- 3. blast radius: callers, BFS up to `hops` levels ------------------
     frontier = {r["id"]: r for r in changed_rows}
@@ -247,6 +271,13 @@ def verify_findings(
        pack (its definition range, a call site of it, or the hunk that
        introduces it) — a real symbol plus an unrelated grounded line is
        not evidence.
+
+    Note: association lookup tail-matches names (`Foo.load_config` finds
+    the lines of a real `load_config`). That is deliberate — models often
+    qualify names loosely — and the association check itself is the guard:
+    a hallucinated name only survives if it tail-matches a real symbol
+    AND cites one of that symbol's own locations. Do not "fix" the
+    tail-matching without replacing that guard.
     """
     grounded = set(grounded_lines)
     symbol_lines = symbol_lines or {}

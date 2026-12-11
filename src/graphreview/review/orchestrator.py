@@ -75,10 +75,10 @@ def build_context_pack(
     query.validate_pack_params(hops, budget)
     impact = query.impact(conn, diff_text)
     file_diffs = parse_unified_diff(diff_text)
-    items: list[dict] = []
-    dropped: list[dict] = []
+    builder = query.PackBuilder(budget)
+    items, dropped = builder.items, builder.dropped
+    try_add = builder.try_add
     grounded: set[tuple[str, int]] = set()
-    used = 0
 
     # Evidence binding: symbol name -> the (file, line) locations in this
     # pack that are actually about that symbol. Verification requires a
@@ -93,16 +93,6 @@ def build_context_pack(
             if info["file"] == fd.path:
                 symbol_lines.setdefault(name, set()).update(hunk_lines)
 
-    def try_add(kind: str, ref: str, text: str) -> bool:
-        nonlocal used
-        cost = query.estimate_tokens(text)
-        if used + cost > budget:
-            dropped.append({"kind": kind, "ref": ref, "tokens": cost})
-            return False
-        used += cost
-        items.append({"kind": kind, "ref": ref, "text": text, "tokens": cost})
-        return True
-
     # --- 1. the diff itself -------------------------------------------------
     diff_text_block = "## Diff\n```diff\n" + diff_text.rstrip("\n") + "\n```"
     if try_add("diff", "diff", diff_text_block):
@@ -116,15 +106,12 @@ def build_context_pack(
         lines = diff_text_block.splitlines()
         kept: list[str] = []
         for ln in lines:
-            if query.estimate_tokens("\n".join(kept + [ln])) > budget - used:
+            if query.estimate_tokens("\n".join(kept + [ln])) > budget - builder.used:
                 break
             kept.append(ln)
         if kept:
             text = "\n".join(kept) + f"\n(diff truncated by budget at line {len(kept)})"
-            used += query.estimate_tokens(text)
-            items.append(
-                {"kind": "diff", "ref": "diff", "text": text, "tokens": query.estimate_tokens(text)}
-            )
+            builder.add_forced("diff", "diff", text)
 
     # --- 2. changed-symbol definitions --------------------------------------
     changed_rows: list[dict] = []
@@ -219,7 +206,7 @@ def build_context_pack(
         )
         # The notice is part of the pack the model reads, so its cost is
         # counted in tokens_used rather than appended for free.
-        used += query.estimate_tokens(notice)
+        builder.used += query.estimate_tokens(notice)
         text += notice
     prompt = (
         "Review the change below. The context pack contains the diff, the"
@@ -231,7 +218,7 @@ def build_context_pack(
         "impact": impact,
         "items": items,
         "dropped": dropped,
-        "tokens_used": used,
+        "tokens_used": builder.used,
         "budget": budget,
         "grounded_lines": sorted(grounded),
         "symbol_lines": {k: sorted(v) for k, v in symbol_lines.items()},

@@ -71,8 +71,8 @@ python3 -m venv .venv
 .venv/bin/python -m graphreview review --diff change.patch --dry-run   # pack + prompt only
 .venv/bin/python -m graphreview review --diff change.patch             # full loop
 
-# Use a specific database file (the two indexes built for docs/PROOF.md
-# are kept in this repo root as graphreview-redeemly.db / graphreview-pragent.db):
+# Use a specific database file (indexes are local build artifacts — *.db is
+# gitignored; the two indexes behind docs/PROOF.md were built this way):
 .venv/bin/python -m graphreview --db graphreview-pragent.db callers get_pr_diff
 ```
 

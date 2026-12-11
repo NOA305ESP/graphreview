@@ -70,6 +70,8 @@ class FileDiff:
 
 def _strip_prefix(p: str) -> str:
     p = p.strip()
+    # Plain `diff -u` headers append a tab + timestamp: `--- path\t2026-01-01`.
+    p = p.split("\t")[0].strip()
     if p.startswith('"') and p.endswith('"'):
         p = p[1:-1]
     if p[:2] in ("a/", "b/"):
@@ -96,6 +98,39 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
         hunk = None
 
     for raw in text.splitlines():
+        # Inside an active hunk (line counts not yet exhausted), every line
+        # is a body line — even one starting with "--- " or "+++ " (a deleted
+        # line whose content begins "-- ", an added line beginning "++ ").
+        # Header patterns are only recognised between hunks.
+        if hunk is not None and (old_left > 0 or new_left > 0):
+            if raw.startswith("\\"):
+                continue  # "\ No newline at end of file"
+            tag = raw[:1]
+            body = raw[1:] if tag in (" ", "+", "-") else raw
+            if tag == "-":
+                hunk.lines.append(
+                    DiffLine("del", body, hunk.old_start + (hunk.old_count - old_left), None)
+                )
+                old_left -= 1
+            elif tag == "+":
+                hunk.lines.append(
+                    DiffLine("add", body, None, hunk.new_start + (hunk.new_count - new_left))
+                )
+                new_left -= 1
+            else:
+                hunk.lines.append(
+                    DiffLine(
+                        "context",
+                        body,
+                        hunk.old_start + (hunk.old_count - old_left),
+                        hunk.new_start + (hunk.new_count - new_left),
+                    )
+                )
+                old_left -= 1
+                new_left -= 1
+            if old_left <= 0 and new_left <= 0:
+                flush_hunk()
+            continue
         if raw.startswith("diff --git "):
             flush_hunk()
             parts = raw.split()
@@ -131,35 +166,6 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
                 new_count=int(m.group(4) or 1),
             )
             old_left, new_left = hunk.old_count, hunk.new_count
-            continue
-        if hunk is not None and (old_left > 0 or new_left > 0):
-            if raw.startswith("\\"):
-                continue  # "\ No newline at end of file"
-            tag = raw[:1]
-            body = raw[1:] if tag in (" ", "+", "-") else raw
-            if tag == "-":
-                hunk.lines.append(
-                    DiffLine("del", body, hunk.old_start + (hunk.old_count - old_left), None)
-                )
-                old_left -= 1
-            elif tag == "+":
-                hunk.lines.append(
-                    DiffLine("add", body, None, hunk.new_start + (hunk.new_count - new_left))
-                )
-                new_left -= 1
-            else:
-                hunk.lines.append(
-                    DiffLine(
-                        "context",
-                        body,
-                        hunk.old_start + (hunk.old_count - old_left),
-                        hunk.new_start + (hunk.new_count - new_left),
-                    )
-                )
-                old_left -= 1
-                new_left -= 1
-            if old_left <= 0 and new_left <= 0:
-                flush_hunk()
             continue
         # Any other header line (index, rename, Binary files, ...) is ignored.
     flush_hunk()

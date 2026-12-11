@@ -43,7 +43,14 @@ def extract_python(relpath: str, source: bytes) -> FileExtraction:
 
     _collect_symbols(root, source, relpath, None, ex.symbols)
     _collect_imports(root, source, relpath, ex.imports)
-    _collect_dynamic_imports(root, source, relpath, ex.imports)
+    # A bare `import_module(...)` call only counts as the importlib loader
+    # when the file actually binds that name from importlib — otherwise it
+    # is some local function that happens to share the name.
+    bare_loader_ok = any(
+        i.module == "importlib" and i.imported_name == "import_module"
+        for i in ex.imports
+    )
+    _collect_dynamic_imports(root, source, relpath, ex.imports, bare_loader_ok)
     _collect_calls(root, source, relpath, ex, module_sym)
     return ex
 
@@ -88,7 +95,35 @@ def _collect_symbols(node, src, relpath, current_class, out: list[SymbolDef]) ->
             )
             body = child.child_by_field_name("body")
             if body is not None:
-                _collect_symbols(body, src, relpath, current_class, out)
+                # A function body resets the class context: a def nested
+                # inside a method is a local function, not a method of the
+                # enclosing class.
+                _collect_symbols(body, src, relpath, None, out)
+        elif t == "assignment":
+            # `name = lambda ...:` is a function definition in effect.
+            left = child.child_by_field_name("left")
+            right = child.child_by_field_name("right")
+            if (
+                left is not None
+                and left.type == "identifier"
+                and right is not None
+                and right.type == "lambda"
+            ):
+                lname = _text(left, src)
+                params = right.child_by_field_name("parameters")
+                sig = f"{lname}{_collapse(_text(params, src)) if params is not None else '()'}"
+                out.append(
+                    SymbolDef(
+                        name=lname,
+                        kind="method" if current_class else "function",
+                        file=relpath,
+                        start_line=child.start_point[0] + 1,
+                        end_line=child.end_point[0] + 1,
+                        signature=sig[:160],
+                        parent=current_class,
+                    )
+                )
+            _collect_symbols(child, src, relpath, current_class, out)
         else:
             # Covers decorated_definition, if/try/with blocks, etc.
             _collect_symbols(child, src, relpath, current_class, out)
@@ -185,7 +220,7 @@ def _string_literal(node, src) -> str | None:
     return _text(parts[0], src)
 
 
-def _dynamic_import_module(call_node, src) -> str | None:
+def _dynamic_import_module(call_node, src, bare_loader_ok: bool = False) -> str | None:
     """Module name if `call_node` is importlib.import_module / __import__
     called with a string-literal first argument, else None."""
     if call_node.type != "call":
@@ -194,7 +229,13 @@ def _dynamic_import_module(call_node, src) -> str | None:
     if fn is None:
         return None
     is_loader = False
-    if fn.type == "identifier" and _text(fn, src) in ("__import__", "import_module"):
+    if fn.type == "identifier" and _text(fn, src) == "__import__":
+        is_loader = True
+    elif (
+        fn.type == "identifier"
+        and _text(fn, src) == "import_module"
+        and bare_loader_ok
+    ):
         is_loader = True
     elif fn.type == "attribute":
         attr = fn.child_by_field_name("attribute")
@@ -221,7 +262,7 @@ def _dynamic_import_module(call_node, src) -> str | None:
     return None
 
 
-def _collect_dynamic_imports(node, src, relpath, out: list[ImportRec]) -> None:
+def _collect_dynamic_imports(node, src, relpath, out: list[ImportRec], bare_loader_ok: bool = False) -> None:
     """Extract bindings from importlib.import_module("...") / __import__("...")
     with a string-literal target.
 
@@ -234,7 +275,7 @@ def _collect_dynamic_imports(node, src, relpath, out: list[ImportRec]) -> None:
 
     def walk(n) -> None:
         if n.type == "call":
-            module = _dynamic_import_module(n, src)
+            module = _dynamic_import_module(n, src, bare_loader_ok)
             if module is not None:
                 local = ""
                 parent = n.parent

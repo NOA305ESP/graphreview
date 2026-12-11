@@ -145,6 +145,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_index = sub.add_parser("index", help="index a repository")
     p_index.add_argument("path", help="path to the repository root")
+    p_index.add_argument(
+        "--force",
+        action="store_true",
+        help="allow replacing an existing index with an empty one",
+    )
 
     p_callers = sub.add_parser("callers", help="list callers of a symbol")
     p_callers.add_argument("name", help="symbol name, e.g. get_user or UserService.get")
@@ -191,7 +196,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "index":
-        st = index_repository(args.path, args.db)
+        try:
+            st = index_repository(args.path, args.db, force=args.force)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(_format_stats(st))
         return 0
 

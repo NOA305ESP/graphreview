@@ -29,13 +29,19 @@ def _iter_repo_files(root: str):
             yield abspath, relpath
 
 
-def index_repository(repo_path: str, db_path: str) -> dict:
+def index_repository(repo_path: str, db_path: str, force: bool = False) -> dict:
     """Index the repository at `repo_path` into the SQLite db at `db_path`.
 
     Returns the stats dict from graphstore.stats(). Re-indexing replaces
     any previous index in that database.
+
+    Safety: `repo_path` must be an existing directory, and an existing
+    non-empty index is never replaced by an empty one (zero extractable
+    files) unless `force` is set — a typo'd path must not wipe the graph.
     """
     root = os.path.abspath(repo_path)
+    if not os.path.isdir(root):
+        raise ValueError(f"index path is not a directory: {repo_path}")
     all_files: set[str] = set()
     extractions: list[FileExtraction] = []
     skipped_unsupported = 0
@@ -75,6 +81,14 @@ def index_repository(repo_path: str, db_path: str) -> dict:
 
     conn = graphstore.connect(db_path)
     try:
+        if not force and not extractions:
+            existing = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            if existing:
+                raise ValueError(
+                    f"refusing to replace the existing index ({existing} files) "
+                    f"with an empty one — no indexable files found under {root}. "
+                    "Pass force=True / --force if this is intended."
+                )
         graphstore.write_index(conn, root, extractions, edges, resolver)
         result = graphstore.stats(conn)
     finally:

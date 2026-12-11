@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "graphreview"
+version = "0.2.0"
+description = "Full-codebase graph indexing and multi-agent code review, self-hosted."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "tree-sitter==0.27.0",
+    "tree-sitter-python==0.25.0",
+    "tree-sitter-typescript==0.23.2",
+]
+
+[project.optional-dependencies]
+service = [
+    "fastapi",
+    "uvicorn",
+    "litellm",
+]
+
+[project.scripts]
+graphreview = "graphreview.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,19 @@
+services:
+  graphreview:
+    build: .
+    image: graphreview:dev
+    environment:
+      GRAPHREVIEW_MODEL_BASE_URL: ${GRAPHREVIEW_MODEL_BASE_URL:-http://host.docker.internal:11434/v1}
+      GRAPHREVIEW_MODEL_API_KEY: ${GRAPHREVIEW_MODEL_API_KEY:-ollama}
+      GRAPHREVIEW_MODEL: ${GRAPHREVIEW_MODEL:-llama3.1}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GRAPHREVIEW_DB: /data/graphreview.db
+    volumes:
+      - graphreview-data:/data
+    ports:
+      - "8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  graphreview-data:

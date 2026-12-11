@@ -1,0 +1,10 @@
+--- a/packages/wallet/src/index.ts
++++ b/packages/wallet/src/index.ts
+@@ -255,6 +255,7 @@
+  */
+ export function transitionWalletPassStatus(
+   transition: WalletPassStateTransition,
++  actor: string,
+ ): WalletValidationResult {
+   const validTargets = PASS_TRANSITIONS[transition.from]
+   if (!validTargets) {

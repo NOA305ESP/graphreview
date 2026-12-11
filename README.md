@@ -32,6 +32,7 @@ the graph cannot support — depth without the noise.
 | Graph query API (context packs, related tests, diff impact) | **Working** (library + CLI; HTTP API planned) — see [docs/PROOF2.md](docs/PROOF2.md) |
 | Review orchestrator (CLI-first, verification pass) | **Working** with mock + OpenAI-compatible backends — see [docs/PROOF2.md](docs/PROOF2.md) |
 | Test suite (pytest) + CI workflow | **Working** — suite in `tests/`; CI runs it plus a self-index smoke test on push/PR |
+| GitHub PR loop (polling: `review-pr <pr-url>`) | **Working** — fetches the PR diff via the API, reviews it, posts/updates one summary comment (`GITHUB_TOKEN`) — see [docs/PROOF7.md](docs/PROOF7.md) |
 | GitHub webhook / App | Stub — not implemented |
 | FastAPI service | Stub — not implemented |
 

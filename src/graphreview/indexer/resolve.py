@@ -26,10 +26,50 @@ import re
 from graphreview.indexer.model import CallSite, FileExtraction, ImportRec, SymbolDef
 
 
+def _strip_jsonc_comments(text: str) -> str:
+    """Remove // and /* */ comments without touching string literals.
+
+    A naive regex strip corrupts any string value containing `//` (a URL,
+    a path) and the config then fails to parse *silently* — zero aliases.
+    This scanner tracks string state, so only real comments are removed.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _parse_jsonc(text: str) -> dict:
     """Parse tsconfig-style JSON: // and /* */ comments, trailing commas."""
-    text = re.sub(r"//[^\n]*", "", text)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = _strip_jsonc_comments(text)
     text = re.sub(r",(\s*[}\]])", r"\1", text)
     try:
         data = json.loads(text)

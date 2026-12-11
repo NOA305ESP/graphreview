@@ -93,13 +93,21 @@ def _print_impact(result: dict) -> None:
 
 
 def _run_review(conn, args) -> int:
-    from graphreview.review.model import get_backend
+    from graphreview.review.model import ModelError, get_backend
     from graphreview.review.orchestrator import build_context_pack, review_diff
 
-    with open(args.diff, encoding="utf-8") as fh:
-        diff_text = fh.read()
+    try:
+        with open(args.diff, encoding="utf-8") as fh:
+            diff_text = fh.read()
+    except OSError as exc:
+        print(f"error: cannot read diff file: {exc}", file=sys.stderr)
+        return 2
     root = args.repo or query.repo_root(conn)
-    pack = build_context_pack(conn, root, diff_text, hops=args.hops, budget=args.budget)
+    try:
+        pack = build_context_pack(conn, root, diff_text, hops=args.hops, budget=args.budget)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.dry_run:
         print(pack["prompt"])
         print(
@@ -109,8 +117,14 @@ def _run_review(conn, args) -> int:
             file=sys.stderr,
         )
         return 0
-    backend = get_backend(args.backend)
-    result = review_diff(conn, root, diff_text, backend, hops=args.hops, budget=args.budget)
+    try:
+        backend = get_backend(args.backend)
+        result = review_diff(conn, root, diff_text, backend, hops=args.hops, budget=args.budget)
+    except (ValueError, ModelError) as exc:
+        print(f"error: review failed: {exc}", file=sys.stderr)
+        return 2
+    if result.get("usage"):
+        print(f"usage: {result['usage']}", file=sys.stderr)
     print(f"backend: {result['backend']}")
     print(f"findings in: {len(result['findings_in'])}")
     for f in result["findings_in"]:
@@ -179,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         "--backend",
         choices=("mock", "openai"),
         default=None,
-        help="model backend (default: openai when GRAPHREVIEW_BASE_URL is set, else mock)",
+        help="model backend (default: openai when GRAPHREVIEW_BASE_URL is set; mock is never selected implicitly)",
     )
     p_review.add_argument(
         "--dry-run",
@@ -232,8 +246,12 @@ def main(argv: list[str] | None = None) -> int:
                 why = f"{r['call_sites']} call site(s)" if r["call_sites"] else "imports only"
                 print(f"{r['test_file']}  ({why})")
         elif args.command == "impact":
-            with open(args.diff, encoding="utf-8") as fh:
-                result = query.impact(conn, fh.read())
+            try:
+                with open(args.diff, encoding="utf-8") as fh:
+                    result = query.impact(conn, fh.read())
+            except OSError as exc:
+                print(f"error: cannot read diff file: {exc}", file=sys.stderr)
+                return 2
             _print_impact(result)
         elif args.command == "review":
             return _run_review(conn, args)
@@ -261,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{r['caller']} -> {target}{loc}"
                     f"  at {r['call_file']}:{r['line']}  [{r['confidence']}]"
                 )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     finally:
         conn.close()
     return 0

@@ -7,7 +7,7 @@ import os
 from graphreview import graphstore
 from graphreview.indexer.model import FileExtraction
 from graphreview.indexer.python_lang import extract_python
-from graphreview.indexer.resolve import Resolver
+from graphreview.indexer.resolve import Resolver, load_tsconfig_aliases
 from graphreview.indexer.typescript_lang import extract_typescript
 
 SKIP_DIRS = {
@@ -76,7 +76,9 @@ def index_repository(repo_path: str, db_path: str, force: bool = False) -> dict:
             parse_errors += 1
         extractions.append(ex)
 
-    resolver = Resolver(extractions, all_files)
+    resolver = Resolver(
+        extractions, all_files, path_aliases=load_tsconfig_aliases(root, all_files)
+    )
     edges = resolver.resolve_all(extractions)
 
     conn = graphstore.connect(db_path)

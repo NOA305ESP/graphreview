@@ -363,16 +363,35 @@ def impact(conn: sqlite3.Connection, diff_text: str) -> dict:
         touched = set(fd.touched_old_lines())
         if not touched:
             continue
-        syms = conn.execute(
-            "SELECT s.*, f.path AS file_path FROM symbols s"
-            " JOIN files f ON f.id = s.file_id"
-            " WHERE s.file_id = ? AND s.kind != 'module' ORDER BY s.start_line",
-            (file_id,),
-        ).fetchall()
-        for s in syms:
-            s = dict(s)
-            if not any(s["start_line"] <= t <= s["end_line"] for t in touched):
-                continue
+        syms = [
+            dict(s)
+            for s in conn.execute(
+                "SELECT s.*, f.path AS file_path FROM symbols s"
+                " JOIN files f ON f.id = s.file_id"
+                " WHERE s.file_id = ? ORDER BY s.start_line",
+                (file_id,),
+            ).fetchall()
+        ]
+        module_sym = next((s for s in syms if s["kind"] == "module"), None)
+        concrete = [s for s in syms if s["kind"] != "module"]
+        # Innermost symbol per touched line: a method edit marks the method,
+        # not the whole enclosing class. Lines covered by no concrete symbol
+        # are top-level code (constants, imports, registration) and map to
+        # the file's module symbol.
+        picked: dict[int, dict] = {}
+        for t in sorted(touched):
+            containing = [
+                s for s in concrete if s["start_line"] <= t <= s["end_line"]
+            ]
+            if containing:
+                best = min(
+                    containing,
+                    key=lambda s: (s["end_line"] - s["start_line"], -s["start_line"]),
+                )
+                picked[best["id"]] = best
+            elif module_sym is not None:
+                picked[module_sym["id"]] = module_sym
+        for s in picked.values():
             changed_symbols.append(
                 {
                     "name": s["name"],

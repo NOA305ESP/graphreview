@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sqlite3
 
+from graphreview import graphstore
 from graphreview.diffparse import parse_unified_diff
 
 # ---------------------------------------------------------------------------
@@ -46,23 +47,11 @@ def repo_root(conn: sqlite3.Connection) -> str:
 
 
 def matching_symbols(conn: sqlite3.Connection, name: str) -> list[dict]:
-    """Symbols matching a plain or Class.method name (same rule as the CLI)."""
-    if "." in name:
-        rows = conn.execute(
-            "SELECT s.*, f.path AS file_path FROM symbols s"
-            " JOIN files f ON f.id = s.file_id WHERE s.qualified_name = ?"
-            " ORDER BY f.path, s.start_line",
-            (name,),
-        ).fetchall()
-        if rows:
-            return [dict(r) for r in rows]
-    rows = conn.execute(
-        "SELECT s.*, f.path AS file_path FROM symbols s"
-        " JOIN files f ON f.id = s.file_id WHERE s.name = ? AND s.kind != 'module'"
-        " ORDER BY f.path, s.start_line",
-        (name,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    """Symbols matching a plain or Class.method name (same rule as the CLI).
+
+    Delegates to graphstore._matching_symbols — the single implementation.
+    """
+    return [dict(r) for r in graphstore._matching_symbols(conn, name)]
 
 
 def symbol_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -91,33 +80,13 @@ def read_source(root: str, relpath: str, start_line: int, end_line: int) -> str:
 
 
 def direct_callers(conn: sqlite3.Connection, symbol_id: int) -> list[dict]:
-    rows = conn.execute(
-        "SELECT e.id AS edge_id, e.line, e.confidence,"
-        " cs.id AS caller_id, cs.qualified_name AS caller, cs.name AS caller_name,"
-        " cf.path AS caller_file, f.path AS call_file"
-        " FROM edges e"
-        " JOIN symbols cs ON cs.id = e.caller_symbol_id"
-        " JOIN files cf ON cf.id = cs.file_id"
-        " JOIN files f ON f.id = e.file_id"
-        " WHERE e.callee_symbol_id = ? ORDER BY f.path, e.line",
-        (symbol_id,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    """Edges into one symbol id. Delegates to graphstore.callers_of."""
+    return graphstore.callers_of(conn, symbol_id)
 
 
 def direct_callees(conn: sqlite3.Connection, symbol_id: int) -> list[dict]:
-    rows = conn.execute(
-        "SELECT e.id AS edge_id, e.line, e.confidence, e.callee_name,"
-        " ts.id AS callee_id, ts.qualified_name AS callee, tf.path AS callee_file,"
-        " f.path AS call_file"
-        " FROM edges e"
-        " LEFT JOIN symbols ts ON ts.id = e.callee_symbol_id"
-        " LEFT JOIN files tf ON tf.id = ts.file_id"
-        " JOIN files f ON f.id = e.file_id"
-        " WHERE e.caller_symbol_id = ? ORDER BY f.path, e.line",
-        (symbol_id,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    """Edges out of one symbol id. Delegates to graphstore.callees_of."""
+    return graphstore.callees_of(conn, symbol_id)
 
 
 def importing_files(conn: sqlite3.Connection, file_id: int) -> list[dict]:
@@ -149,6 +118,36 @@ def validate_pack_params(hops: int, budget: int) -> None:
         raise ValueError(f"hops must be between 0 and 5 (got {hops})")
 
 
+class PackBuilder:
+    """Budgeted item accumulator for context packs.
+
+    Shared by query.context_pack and the review orchestrator — the
+    try_add/drop logic previously existed as two identical closures.
+    """
+
+    def __init__(self, budget: int):
+        self.budget = budget
+        self.items: list[dict] = []
+        self.dropped: list[dict] = []
+        self.used = 0
+
+    def try_add(self, kind: str, ref: str, text: str) -> bool:
+        cost = estimate_tokens(text)
+        if self.used + cost > self.budget:
+            self.dropped.append({"kind": kind, "ref": ref, "tokens": cost})
+            return False
+        self.used += cost
+        self.items.append({"kind": kind, "ref": ref, "text": text, "tokens": cost})
+        return True
+
+    def add_forced(self, kind: str, ref: str, text: str) -> None:
+        """Append regardless of budget (cost still counted) — for content
+        the caller has already truncated to fit."""
+        cost = estimate_tokens(text)
+        self.used += cost
+        self.items.append({"kind": kind, "ref": ref, "text": text, "tokens": cost})
+
+
 def context_pack(
     conn: sqlite3.Connection,
     root: str,
@@ -166,19 +165,9 @@ def context_pack(
     """
     validate_pack_params(hops, budget)
     symbols = matching_symbols(conn, name)
-    items: list[dict] = []
-    dropped: list[dict] = []
-    used = 0
-
-    def try_add(kind: str, ref: str, text: str) -> bool:
-        nonlocal used
-        cost = estimate_tokens(text)
-        if used + cost > budget:
-            dropped.append({"kind": kind, "ref": ref, "tokens": cost})
-            return False
-        used += cost
-        items.append({"kind": kind, "ref": ref, "text": text, "tokens": cost})
-        return True
+    builder = PackBuilder(budget)
+    items, dropped = builder.items, builder.dropped
+    try_add = builder.try_add
 
     if not symbols:
         return {
@@ -201,13 +190,13 @@ def context_pack(
         if sym["signature"]:
             header += f"\nSignature: {sym['signature']}"
         text = header + "\n```\n" + src + "\n```"
-        if estimate_tokens(text) > budget - used and src:
+        if estimate_tokens(text) > budget - builder.used and src:
             # Truncate the definition body line by line to fit the budget.
             lines = src.splitlines()
             kept: list[str] = []
             for ln in lines:
                 cand = header + "\n```\n" + "\n".join(kept + [ln]) + "\n```"
-                if estimate_tokens(cand) > budget - used:
+                if estimate_tokens(cand) > budget - builder.used:
                     break
                 kept.append(ln)
             if kept:
@@ -285,10 +274,12 @@ def context_pack(
     rendered = [f"# Context for '{name}' (budget {budget} tokens, hops {hops})"]
     rendered += [it["text"] for it in items]
     if dropped:
-        rendered.append(
+        notice = (
             f"# Dropped by budget: {len(dropped)} item(s) "
             f"({sum(d['tokens'] for d in dropped)} tokens over)"
         )
+        builder.used += estimate_tokens(notice)  # the notice is pack content too
+        rendered.append(notice)
     return {
         "symbol": name,
         "found": True,
@@ -304,7 +295,7 @@ def context_pack(
         ],
         "items": items,
         "dropped": dropped,
-        "tokens_used": used,
+        "tokens_used": builder.used,
         "budget": budget,
         "text": "\n\n".join(rendered) + "\n",
     }

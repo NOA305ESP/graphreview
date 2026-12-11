@@ -386,6 +386,12 @@ def review_diff(
             "budget": pack["budget"],
             "dropped": len(pack["dropped"]),
         },
+        "impact": {
+            "changed_symbols": pack["impact"]["changed_symbols"],
+            "caller_count": pack["impact"]["caller_count"],
+            "related_tests": pack["impact"]["related_tests"],
+            "unindexed_files": pack["impact"]["unindexed_files"],
+        },
         "findings_in": findings_in,
         "dropped": dropped,
         "findings": kept,

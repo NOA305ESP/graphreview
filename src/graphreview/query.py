@@ -141,6 +141,14 @@ def importing_files(conn: sqlite3.Connection, file_id: int) -> list[dict]:
 # context pack
 
 
+def validate_pack_params(hops: int, budget: int) -> None:
+    """Reject pack parameters that cannot produce a meaningful pack."""
+    if budget < 100:
+        raise ValueError(f"budget must be at least 100 tokens (got {budget})")
+    if not 0 <= hops <= 5:
+        raise ValueError(f"hops must be between 0 and 5 (got {hops})")
+
+
 def context_pack(
     conn: sqlite3.Connection,
     root: str,
@@ -156,6 +164,7 @@ def context_pack(
     still fit. Definition source is line-truncated if it alone exceeds the
     budget.
     """
+    validate_pack_params(hops, budget)
     symbols = matching_symbols(conn, name)
     items: list[dict] = []
     dropped: list[dict] = []

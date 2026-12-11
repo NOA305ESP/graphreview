@@ -18,9 +18,54 @@ can only resolve via strategy 1 (self/this), 2 (obj is an imported name), or
 
 from __future__ import annotations
 
+import json
+import os
 import posixpath
+import re
 
 from graphreview.indexer.model import CallSite, FileExtraction, ImportRec, SymbolDef
+
+
+def _parse_jsonc(text: str) -> dict:
+    """Parse tsconfig-style JSON: // and /* */ comments, trailing commas."""
+    text = re.sub(r"//[^\n]*", "", text)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r",(\s*[}\]])", r"\1", text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_tsconfig_aliases(root: str, all_files: set[str]) -> list[tuple[str, list[str]]]:
+    """Path aliases from root-level tsconfig/jsconfig files.
+
+    Returns [(pattern, [target, ...]), ...] with targets repo-relative,
+    e.g. ("@repo/*", ["packages/*"]) or ("@/", ["src/"]). Only root-level
+    configs are read (tsconfig.json, tsconfig.base.json, jsconfig.json);
+    per-package configs in monorepos are a known gap.
+    """
+    aliases: list[tuple[str, list[str]]] = []
+    for name in ("tsconfig.json", "tsconfig.base.json", "jsconfig.json"):
+        if name not in all_files:
+            continue
+        try:
+            with open(os.path.join(root, name), encoding="utf-8") as fh:
+                cfg = _parse_jsonc(fh.read())
+        except OSError:
+            continue
+        opts = cfg.get("compilerOptions") or {}
+        base_url = opts.get("baseUrl") or "."
+        base = "" if base_url in (".", "./") else posixpath.normpath(base_url)
+        for pattern, targets in (opts.get("paths") or {}).items():
+            resolved = []
+            for t in targets or []:
+                p = posixpath.normpath(posixpath.join(base, t)) if base else posixpath.normpath(t)
+                resolved.append(p)
+            if resolved:
+                aliases.append((pattern, resolved))
+    return aliases
 
 
 # Method names ubiquitously provided by builtin / container / library types
@@ -59,13 +104,22 @@ class ResolvedEdge:
 
 
 class Resolver:
-    def __init__(self, extractions: list[FileExtraction], all_files: set[str]):
+    def __init__(
+        self,
+        extractions: list[FileExtraction],
+        all_files: set[str],
+        path_aliases: list[tuple[str, list[str]]] | None = None,
+    ):
         self.all_files = all_files
+        self.path_aliases = path_aliases or []
         self.symbols: list[SymbolDef] = []
         self.by_key: dict[tuple[str, str, int], SymbolDef] = {}
         self.by_file_name: dict[tuple[str, str], list[SymbolDef]] = {}
         self.by_name: dict[str, list[SymbolDef]] = {}
-        self.imports_by_file: dict[str, dict[str, ImportRec]] = {}
+        # A local name can be bound more than once in a file (an import and
+        # a re-export of the same name in a barrel, shadowing, ...). Keep
+        # every binding; consumers try each until one resolves.
+        self.imports_by_file: dict[str, dict[str, list[ImportRec]]] = {}
         self._import_file_cache: dict[tuple[str, str, int, str], list[str]] = {}
 
         for ex in extractions:
@@ -74,11 +128,14 @@ class Resolver:
                 self.by_key[sym.key] = sym
                 self.by_file_name.setdefault((sym.file, sym.name), []).append(sym)
                 self.by_name.setdefault(sym.name, []).append(sym)
-            fmap: dict[str, ImportRec] = {}
+            fmap: dict[str, list[ImportRec]] = {}
             for imp in ex.imports:
                 if imp.local_name:
-                    fmap[imp.local_name] = imp
+                    fmap.setdefault(imp.local_name, []).append(imp)
             self.imports_by_file[ex.file] = fmap
+
+    def _imports_for(self, file: str, name: str) -> list[ImportRec]:
+        return self.imports_by_file.get(file, {}).get(name, [])
 
     # -- import -> file resolution -------------------------------------------
 
@@ -157,7 +214,18 @@ class Resolver:
             stems.append(posixpath.join("src", rest))
             stems.append(rest)
         else:
-            return []  # bare specifier: external package, not in this repo
+            # tsconfig/jsconfig `paths` aliases (e.g. "@repo/ui", "#internal")
+            for pattern, targets in self.path_aliases:
+                if "*" in pattern:
+                    pre, _, post = pattern.partition("*")
+                    if module.startswith(pre) and module.endswith(post) and len(module) >= len(pre) + len(post):
+                        middle = module[len(pre): len(module) - len(post) if post else None]
+                        for t in targets:
+                            stems.append(t.replace("*", middle))
+                elif module == pattern:
+                    stems.extend(targets)
+            if not stems:
+                return []  # bare specifier: external package, not in this repo
 
         candidates: list[str] = []
         for stem in stems:
@@ -216,8 +284,7 @@ class Resolver:
         if sym is not None:
             return sym, "same-file"
         # 2. import
-        imp = self.imports_by_file.get(site.file, {}).get(name)
-        if imp is not None:
+        for imp in self._imports_for(site.file, name):
             sym = self._via_import(imp, name)
             if sym is not None:
                 return sym, "import"
@@ -243,9 +310,19 @@ class Resolver:
         if syms:
             return self._first(syms)
         if depth < 1:
-            imp = self.imports_by_file.get(file, {}).get(name)
-            if imp is not None:
-                return self._via_import(imp, name, depth=depth + 1)
+            for imp in self._imports_for(file, name):
+                sym = self._via_import(imp, name, depth=depth + 1)
+                if sym is not None:
+                    return sym
+            # Wildcard re-exports (`export * from`, `from x import *`):
+            # the name may be defined in any wildcard target file.
+            for bindings in self.imports_by_file.get(file, {}).values():
+                for imp in bindings:
+                    if imp.imported_name == "*" and imp.local_name in ("*", ""):
+                        for tf in self.import_target_files(imp):
+                            sym = self._lookup_in_file(tf, name, kinds, depth=depth + 1)
+                            if sym is not None:
+                                return sym
         return None
 
     def _via_import(self, imp: ImportRec, local_name: str, depth: int = 0) -> SymbolDef | None:
@@ -286,9 +363,8 @@ class Resolver:
                 if sym is not None:
                     return sym, "same-file"
 
-        # 2. base is an imported name
-        imp = self.imports_by_file.get(site.file, {}).get(base)
-        if imp is not None:
+        # 2. base is an imported name (try each binding of that name)
+        for imp in self._imports_for(site.file, base):
             targets = self.import_target_files(imp)
             if imp.imported_name in ("", "*"):
                 # Module / namespace object: attr is a symbol of that module.

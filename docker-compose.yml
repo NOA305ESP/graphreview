@@ -3,8 +3,8 @@ services:
     build: .
     image: graphreview:dev
     environment:
-      GRAPHREVIEW_MODEL_BASE_URL: ${GRAPHREVIEW_MODEL_BASE_URL:-http://host.docker.internal:11434/v1}
-      GRAPHREVIEW_MODEL_API_KEY: ${GRAPHREVIEW_MODEL_API_KEY:-ollama}
+      GRAPHREVIEW_BASE_URL: ${GRAPHREVIEW_BASE_URL:-http://host.docker.internal:11434/v1}
+      GRAPHREVIEW_API_KEY: ${GRAPHREVIEW_API_KEY:-ollama}
       GRAPHREVIEW_MODEL: ${GRAPHREVIEW_MODEL:-llama3.1}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GRAPHREVIEW_DB: /data/graphreview.db

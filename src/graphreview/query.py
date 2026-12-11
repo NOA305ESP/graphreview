@@ -18,7 +18,7 @@ from graphreview.diffparse import parse_unified_diff
 
 
 def estimate_tokens(text: str) -> int:
-    """Cheap deterministic token estimate (~4 chars/token)."""
+    """Cheap deterministic token estimate (~4 chars/token, rounded up)."""
     return max(1, (len(text) + 3) // 4)
 
 

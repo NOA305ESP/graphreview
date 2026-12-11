@@ -1,8 +1,8 @@
 # Contributing to GraphReview
 
-Thanks for your interest. GraphReview is in early development; the indexer
-and graph store work today, the review orchestrator and GitHub integration
-are stubs (see README status table and `docs/architecture.md`).
+Thanks for your interest. GraphReview is in early development; the indexer,
+graph store, query API and review loop work today, the GitHub integration
+is a stub (see README status table and `docs/architecture.md`).
 
 ## Development setup
 

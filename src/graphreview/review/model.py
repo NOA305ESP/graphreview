@@ -21,8 +21,21 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import time
+import urllib.error
 import urllib.request
+
+
+class ModelError(Exception):
+    """The model endpoint could not be reached or returned an error."""
+
+
+class ModelResponseError(ModelError):
+    """The model responded, but its output could not be parsed as findings.
+
+    Kept distinct from "the model found nothing": an unparseable response
+    must never be reported as a clean review.
+    """
 
 
 def load_env() -> dict:
@@ -33,10 +46,15 @@ def load_env() -> dict:
             with open(candidate, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
+                    if line.startswith("export "):
+                        line = line[len("export "):].lstrip()
                     if not line or line.startswith("#") or "=" not in line:
                         continue
                     key, _, value = line.partition("=")
-                    cfg.setdefault(key.strip(), value.strip())
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                        value = value[1:-1]
+                    cfg.setdefault(key.strip(), value)
         except OSError:
             pass
     return cfg
@@ -124,16 +142,28 @@ class MockBackend:
 class OpenAICompatibleBackend:
     name = "openai"
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: int = 300):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: int = 300,
+        max_tokens: int = 4096,
+        retries: int = 2,
+    ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.retries = retries
+        self.last_usage: dict | None = None
 
     def generate(self, prompt: str, pack: dict) -> list[dict]:
         body = {
             "model": self.model,
             "temperature": 0,
+            "max_tokens": self.max_tokens,
             "messages": [
                 {
                     "role": "system",
@@ -161,34 +191,130 @@ class OpenAICompatibleBackend:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        content = payload["choices"][0]["message"]["content"]
+        payload = self._post_with_retry(req)
+        self.last_usage = payload.get("usage")
+        try:
+            content = payload["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ModelResponseError(
+                f"unexpected response shape from {self.base_url}: {exc}"
+            ) from exc
+        if not isinstance(content, str):
+            raise ModelResponseError(
+                f"model returned non-text content ({type(content).__name__})"
+            )
         return extract_findings(content)
+
+    def _post_with_retry(self, req: urllib.request.Request) -> dict:
+        """POST with bounded retries on transient failures (5xx, network).
+
+        Raises ModelError with a readable message — never a raw traceback
+        and never a silent empty result.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(self.retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code < 500 and exc.code != 429:
+                    raise ModelError(
+                        f"model endpoint returned HTTP {exc.code} ({self.base_url})"
+                    ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ModelResponseError(
+                    f"model endpoint returned a non-JSON response: {exc}"
+                ) from exc
+            if attempt < self.retries:
+                time.sleep(2**attempt)
+        raise ModelError(
+            f"model endpoint unreachable after {self.retries + 1} attempts "
+            f"({self.base_url}): {last_exc}"
+        )
+
+
+def _balanced_array(text: str, start: int) -> str | None:
+    """The balanced [...] slice starting at `start`, respecting strings."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None
 
 
 def extract_findings(content: str) -> list[dict]:
-    """Pull the first JSON array out of a model response; [] if none parses."""
-    m = re.search(r"\[.*\]", content, re.DOTALL)
-    if not m:
-        return []
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
-    return [d for d in data if isinstance(d, dict)]
+    """Extract the findings JSON array from a model response.
+
+    Scans for a balanced [...] array (a greedy regex breaks on prose that
+    contains brackets, e.g. ``x = items[0]`` before the JSON — that used to
+    silently yield zero findings). A response with no parseable array
+    raises ModelResponseError so a broken review is never mistaken for a
+    clean one; a literal ``[]`` from the model is a valid empty result.
+    """
+    if not isinstance(content, str):
+        raise ModelResponseError(
+            f"model content is not text ({type(content).__name__})"
+        )
+    for start, ch in enumerate(content):
+        if ch != "[":
+            continue
+        candidate = _balanced_array(content, start)
+        if candidate is None:
+            continue
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        # A bracketed non-findings fragment in prose (e.g. `items[0]`) also
+        # parses as JSON — accept a candidate only if it is an empty array
+        # or contains at least one finding object.
+        if isinstance(data, list) and (not data or any(isinstance(d, dict) for d in data)):
+            return [d for d in data if isinstance(d, dict)]
+    raise ModelResponseError(
+        "no JSON findings array found in the model response "
+        f"(first 200 chars: {content[:200]!r})"
+    )
 
 
 def get_backend(name: str | None = None):
     """Resolve a backend by name, or from the environment when name is None.
 
-    Default: the OpenAI-compatible backend when a base URL is configured,
-    otherwise the deterministic mock.
+    Default: the OpenAI-compatible backend when a base URL is configured.
+    There is deliberately NO silent mock fallback — the mock emits canned
+    findings (including a fake critical one) for demonstrating the
+    verification pass, so it must be requested explicitly with
+    ``--backend mock``.
     """
     cfg = load_env()
     base_url = cfg.get("GRAPHREVIEW_BASE_URL") or cfg.get("GRAPHREVIEW_MODEL_BASE_URL")
     if name is None:
-        name = "openai" if base_url else "mock"
+        if not base_url:
+            raise ValueError(
+                "no model configured: set GRAPHREVIEW_BASE_URL / "
+                "GRAPHREVIEW_MODEL, or pass --backend mock to run the "
+                "deterministic demo backend"
+            )
+        name = "openai"
     if name == "mock":
         return MockBackend()
     if name == "openai":
@@ -204,5 +330,6 @@ def get_backend(name: str | None = None):
         model = cfg.get("GRAPHREVIEW_MODEL", "")
         if not model:
             raise ValueError("GRAPHREVIEW_MODEL is not set")
-        return OpenAICompatibleBackend(base_url, api_key, model)
+        max_tokens = int(cfg.get("GRAPHREVIEW_MAX_TOKENS", "4096"))
+        return OpenAICompatibleBackend(base_url, api_key, model, max_tokens=max_tokens)
     raise ValueError(f"unknown backend: {name}")

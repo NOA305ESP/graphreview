@@ -27,6 +27,7 @@ DEFAULT_DB = os.environ.get("GRAPHREVIEW_DB", "graphreview.db")
 def _format_stats(st: dict) -> str:
     lines = [
         f"repo:        {st['repo_root']}",
+        f"commit:      {st.get('repo_commit') or '(not recorded)'}",
         f"indexed_at:  {st['indexed_at']}",
         f"files:       {st['files']} parsed"
         + (
@@ -166,6 +167,24 @@ def _run_review_pr(conn, args) -> int:
         print(
             f"warning: the index was built from '{indexed_name}' but the PR "
             f"is on '{repo}' — the graph may not match this repository",
+            file=sys.stderr,
+        )
+    indexed_commit = graphstore.stats(conn).get("repo_commit", "")
+    base_sha = pr.get("base_sha", "")
+    if indexed_commit and base_sha and indexed_commit != base_sha:
+        print(
+            f"warning: STALE INDEX — the index was built from commit "
+            f"{indexed_commit[:12]} but the PR base is {base_sha[:12]}; "
+            "the graph may have drifted from the code under review and "
+            "evidence checks may silently weaken. Re-index from a "
+            "checkout of the PR base to trust this review.",
+            file=sys.stderr,
+        )
+    elif not indexed_commit:
+        print(
+            "warning: the index does not record the commit it was built "
+            "from, so staleness against the PR base cannot be checked — "
+            "re-index with a current GraphReview to enable the check",
             file=sys.stderr,
         )
     try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 
 from graphreview import graphstore
 from graphreview.indexer.model import FileExtraction
@@ -27,6 +28,27 @@ def _iter_repo_files(root: str):
             abspath = os.path.join(dirpath, fn)
             relpath = os.path.relpath(abspath, root).replace(os.sep, "/")
             yield abspath, relpath
+
+
+def _git_head_commit(root: str) -> str:
+    """The checkout's HEAD commit, or "" when it isn't a git checkout.
+
+    Recorded in the index meta so review-pr can detect a stale index
+    (one built from a different commit than the PR's base). Best-effort:
+    any failure — no git, not a repo, no commits — yields "".
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", root, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if out.returncode != 0:
+        return ""
+    return out.stdout.strip()
 
 
 def index_repository(repo_path: str, db_path: str, force: bool = False) -> dict:
@@ -91,7 +113,10 @@ def index_repository(repo_path: str, db_path: str, force: bool = False) -> dict:
                     f"with an empty one — no indexable files found under {root}. "
                     "Pass force=True / --force if this is intended."
                 )
-        graphstore.write_index(conn, root, extractions, edges, resolver)
+        graphstore.write_index(
+            conn, root, extractions, edges, resolver,
+            repo_commit=_git_head_commit(root),
+        )
         result = graphstore.stats(conn)
     finally:
         conn.close()

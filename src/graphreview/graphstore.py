@@ -63,7 +63,14 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def write_index(conn: sqlite3.Connection, repo_root: str, extractions, edges, resolver) -> None:
+def write_index(
+    conn: sqlite3.Connection,
+    repo_root: str,
+    extractions,
+    edges,
+    resolver,
+    repo_commit: str = "",
+) -> None:
     """Replace the entire index with the given extraction + resolution result."""
     from graphreview import __version__
 
@@ -73,6 +80,11 @@ def write_index(conn: sqlite3.Connection, repo_root: str, extractions, edges, re
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('repo_root', ?)", (repo_root,)
         )
+        if repo_commit:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('repo_commit', ?)",
+                (repo_commit,),
+            )
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('indexer_version', ?)", (__version__,)
         )
@@ -243,6 +255,7 @@ def stats(conn: sqlite3.Connection) -> dict:
     }
     return {
         "repo_root": meta.get("repo_root", ""),
+        "repo_commit": meta.get("repo_commit", ""),
         "indexed_at": meta.get("indexed_at", ""),
         "files": count("SELECT COUNT(*) FROM files"),
         "files_by_language": {

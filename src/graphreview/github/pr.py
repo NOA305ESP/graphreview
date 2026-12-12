@@ -178,6 +178,63 @@ def format_comment(result: dict, pr: dict, owner: str, repo: str, number: int) -
     return "\n".join(lines) + "\n"
 
 
+def fetch_authenticated_login(token: str | None) -> str | None:
+    """The login the token acts as (GET /user), or None if undeterminable.
+
+    A failed lookup is not fatal: GitHub App installation tokens, for
+    example, cannot always resolve /user. Callers fall back to
+    marker-only matching in that case rather than breaking the loop.
+    """
+    if not token:
+        return None
+    try:
+        _, raw = _request("GET", f"{API_BASE}/user", token)
+    except GitHubError:
+        return None
+    return json.loads(raw).get("login") or None
+
+
+def _is_our_comment(comment: dict, login: str | None) -> bool:
+    """True when a comment is GraphReview's own summary comment.
+
+    The HTML marker alone is not trusted: anyone who can comment could
+    plant it and have their comment overwritten (or spoof the summary).
+    When the authenticated login is known, the comment's author must
+    match it. When it isn't (see fetch_authenticated_login), the marker
+    is all we have — posting would need a working token anyway.
+    """
+    if COMMENT_MARKER not in (comment.get("body") or ""):
+        return False
+    if login is None:
+        return True
+    return (comment.get("user") or {}).get("login") == login
+
+
+def _find_own_comment(
+    owner: str, repo: str, number: int, token: str | None, login: str | None
+) -> dict | None:
+    """Scan ALL comment pages for our previous summary comment.
+
+    A busy PR can push the summary past the first 100 comments; without
+    pagination a re-review would post a duplicate instead of updating.
+    """
+    page = 1
+    while True:
+        _, raw = _request(
+            "GET",
+            f"{API_BASE}/repos/{owner}/{repo}/issues/{number}/comments"
+            f"?per_page=100&page={page}",
+            token,
+        )
+        comments = json.loads(raw)
+        for c in comments:
+            if _is_our_comment(c, login):
+                return c
+        if len(comments) < 100:
+            return None
+        page += 1
+
+
 def post_or_update_comment(
     owner: str, repo: str, number: int, body_text: str, token: str | None
 ) -> tuple[str, str]:
@@ -185,16 +242,8 @@ def post_or_update_comment(
 
     Returns (action, comment_url) with action "created" or "updated".
     """
-    _, raw = _request(
-        "GET",
-        f"{API_BASE}/repos/{owner}/{repo}/issues/{number}/comments?per_page=100",
-        token,
-    )
-    existing = None
-    for c in json.loads(raw):
-        if COMMENT_MARKER in (c.get("body") or ""):
-            existing = c
-            break
+    login = fetch_authenticated_login(token)
+    existing = _find_own_comment(owner, repo, number, token, login)
     if existing is not None:
         _, raw = _request(
             "PATCH",
